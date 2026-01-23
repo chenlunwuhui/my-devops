@@ -1,0 +1,298 @@
+Q1
+需要添加额外san (subject alternative name) 证书允许的额外地址列表
+# 1) 先备份旧证书/私钥
+cp -a apiserver.crt apiserver.crt.bak.$(date +%F_%H%M%S)
+cp -a apiserver.key apiserver.key.bak.$(date +%F_%H%M%S)
+# 2) 移走原文件(不建议直接 rm)
+mv apiserver.crt apiserver.crt.old
+mv apiserver.key apiserver.key.old
+# 3) 重新生成(带你要的新 SAN)
+kubeadm init phase certs apiserver \
+  --apiserver-cert-extra-sans=4c8g,kubernetes,kubernetes.default,kubernetes.default.svc,kubernetes.default.svc.cluster.local,10.96.0.1,192.168.13.128,100.75.144.37
+# 4) 重启 kubelet 让静态 Pod 的 apiserver 重启加载新证书
+systemctl restart kubelet
+# 5)验证
+openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -text | grep -A1 "Subject Alternative Name"
+# 6)通过进程替换解读这两个的差异
+diff -u <(openssl x509  -in apiserver.crt -noout -text) <(openssl x509  -in a.crt -noout -text)
+
+Q2
+证书和sa有什么区别.证书有哪些.怎么生产不同权限的证书.证书有权限限制和rbac有什么区别.
+.crt证书只是证明合法性.没有权限限制.
+sa有权限控制.
+
+Q3: 从0到1创建只读用户 kubeconfig(完整流程)
+
+[目标]
+创建一个新用户,通过证书认证,只能"看"所有namespace的资源(get/list/watch),不能创建/修改/删除.
+
+[整体思路]
+1. 认证(Authentication): 生成用户证书,证明"你是谁"
+2. 授权(Authorization): 配置RBAC,定义"你能做什么"
+3. 配置(Configuration): 生成kubeconfig,打包连接信息
+
+[详细步骤]
+
+=== 第1步: 生成用户私钥 ===
+cd /etc/kubernetes/pki
+openssl genrsa -out readonly-user.key 2048
+# 说明: 生成2048位RSA私钥,这是后续所有操作的基础
+
+=== 第2步: 生成证书签名请求(CSR) ===
+openssl req -new -key readonly-user.key \
+  -out readonly-user.csr \
+  -subj "/CN=readonly-user/O=readonly-group"
+# 说明:
+# - CN=readonly-user 会被apiserver识别为username
+# - O=readonly-group 会被识别为group(RBAC可以按组授权)
+# 验证CSR: openssl req -in readonly-user.csr -noout -text | grep "Subject:"
+
+=== 第3步: 用集群CA签发用户证书 ===
+openssl x509 -req -in readonly-user.csr \
+  -CA ca.crt \
+  -CAkey ca.key \
+  -CAcreateserial \
+  -out readonly-user.crt \
+  -days 365
+# 说明: 只有集群CA签发的证书,apiserver才会信任
+# 验证证书: openssl x509 -in readonly-user.crt -noout -text | grep -E "Subject:|Issuer:"
+
+[第1-3步逻辑关系详解]
+
+这三步的关系可以用一个比喻来理解:
+1. 第1步(生成私钥) = 你生成了一把"只有你知道密码的锁"
+2. 第2步(生成CSR) = 你写了一份"身份申请书",上面写明你是谁(CN/O),并用你的私钥签名
+3. 第3步(CA签发证书) = 权威机构(集群CA)看了你的申请书,确认后给你一张"身份证"(证书)
+
+详细逻辑关系:
+
+=== 为什么必须先有私钥 ===
+- 私钥(.key)是"成对的钥匙"中的一半
+  * 私钥: 只有你拥有,用来"签名"(证明这个请求/数据是你发出的)
+  * 公钥: 公开的,用来"验签"(验证签名确实是你用私钥签的)
+- RSA算法会同时生成一对: 私钥 + 公钥
+  * 你用私钥签名的数据,只有对应的公钥才能验证
+  * 你第1步生成私钥时,公钥其实也"藏在"私钥里了
+
+=== 为什么需要CSR(不能直接用私钥) ===
+- CSR的作用:
+  1. 把"身份信息"(CN/O)和"公钥"打包在一起
+  2. 用私钥对这份"申请书"签名,证明"这份申请书确实是我发的"
+- 如果直接跳过CSR:
+  * CA无法知道你想要的"身份"是什么(CN/O)
+  * CA无法验证"这个证书请求真的是你发的"(需要你的签名)
+
+=== 为什么必须用集群CA签发 ===
+- 证书信任链:
+  * apiserver启动时,它只信任"由集群CA签发的证书"
+  * 集群CA = /etc/kubernetes/pki/ca.crt + ca.key
+- 如果不用集群CA签发:
+  * apiserver看到证书的Issuer不是集群CA,会拒绝认证
+  * 报错类似: "x509: certificate signed by unknown authority"
+- 证书内容包含:
+  * Subject: CN=readonly-user, O=readonly-group (你的身份信息)
+  * Issuer: CN=kubernetes (集群CA的名字)
+  * 公钥(从你的私钥导出)
+  * CA的签名(用CA的私钥签的)
+
+=== 最终得到的"证书+私钥"怎么用 ===
+- 证书(.crt):
+  * 包含: 你的身份(CN/O) + 你的公钥 + CA的签名
+  * 作用: 证明"你确实是被集群CA认可的身份"
+  * 位置: 放在kubeconfig里,发给apiserver看
+- 私钥(.key):
+  * 只有你拥有,绝对不能泄露
+  * 作用: 每次请求时,用私钥签名证明"这个请求确实是我发的"
+  * 位置: 也在kubeconfig里,但只在你本地用
+
+=== 请求时的完整流程 ===
+1. 你用kubectl发请求时,kubectl会用私钥对请求签名
+2. apiserver收到请求后:
+   a. 看证书的Issuer,确认是集群CA签发的 -> 信任
+   b. 从证书里提取CN/O,识别你是"readonly-user"这个用户
+   c. 用证书里的公钥验证你的签名,确认请求确实是你发的
+3. 认证通过后,RBAC再判断"readonly-user"有什么权限
+
+=== 三者的依赖关系 ===
+私钥(.key) <- CSR需要私钥签名
+  |
+  v
+CSR(.csr) <- 证书签发需要CSR作为输入
+  |
+  v
+证书(.crt) <- 最终可用的认证材料
+  |
+  v
+kubeconfig <- 把证书+私钥打包进去
+
+总结: 第1步生成私钥是基础,第2步用私钥生成CSR是桥梁,第3步用CA签发证书是目标.
+      没有私钥就没有CSR,没有CSR就没有证书,没有证书就无法通过认证.
+
+=== 第4步: 配置RBAC权限(只读) ===
+
+4.1 创建ClusterRole(定义权限规则)
+cat > readonly-clusterrole.yaml <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: readonly-clusterrole
+rules:
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: ["get", "list", "watch"]
+EOF
+kubectl apply -f readonly-clusterrole.yaml
+
+4.2 创建ClusterRoleBinding(把权限绑给用户)
+cat > readonly-clusterrolebinding.yaml <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: readonly-clusterrolebinding
+subjects:
+- kind: User
+  name: readonly-user
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: readonly-clusterrole
+  apiGroup: rbac.authorization.k8s.io
+EOF
+kubectl apply -f readonly-clusterrolebinding.yaml
+# 说明: name: readonly-user 必须和证书里的CN完全一致
+
+=== 第5步: 生成kubeconfig ===
+APISERVER="https://192.168.13.128:6443"  # 改成你的apiserver地址
+KUBECONFIG_OUT="/etc/kubernetes/readonly.yaml"
+USER_NAME="readonly-user"
+CLUSTER_NAME="kubernetes"
+
+# 5.1 配置集群信息(server + CA)
+kubectl config set-cluster ${CLUSTER_NAME} \
+  --server=${APISERVER} \
+  --certificate-authority=/etc/kubernetes/pki/ca.crt \
+  --embed-certs=true \
+  --kubeconfig=${KUBECONFIG_OUT}
+
+# 5.2 配置用户信息(证书 + 私钥)
+kubectl config set-credentials ${USER_NAME} \
+  --client-certificate=/etc/kubernetes/pki/readonly-user.crt \
+  --client-key=/etc/kubernetes/pki/readonly-user.key \
+  --embed-certs=true \
+  --kubeconfig=${KUBECONFIG_OUT}
+
+# 5.3 配置context(把集群和用户组合)
+kubectl config set-context ${USER_NAME}-context \
+  --cluster=${CLUSTER_NAME} \
+  --user=${USER_NAME} \
+  --kubeconfig=${KUBECONFIG_OUT}
+
+# 5.4 设为默认context
+kubectl --kubeconfig=${KUBECONFIG_OUT} config use-context ${USER_NAME}-context
+
+[验证方法]
+# 1. 测试连接和认证
+kubectl --kubeconfig=/etc/kubernetes/readonly.yaml auth whoami
+# 应该显示: username: readonly-user
+
+# 2. 测试只读权限(应该成功)
+kubectl --kubeconfig=/etc/kubernetes/readonly.yaml get ns
+kubectl --kubeconfig=/etc/kubernetes/readonly.yaml get pods -A
+
+# 3. 测试写权限(应该Forbidden)
+kubectl --kubeconfig=/etc/kubernetes/readonly.yaml run test --image=nginx
+# 应该报错: cannot create resource "pods" ... is forbidden
+
+[关键概念总结]
+- 证书(.crt): 证明"你是谁"(认证),证书里的CN/O会被识别为username/group
+- RBAC: 定义"你能做什么"(授权),通过Role/RoleBinding或ClusterRole/ClusterRoleBinding
+- kubeconfig: 打包"连哪个集群,用什么身份登录"的配置文件(YAML格式)
+- 三者的关系: 证书解决认证 -> RBAC解决授权 -> kubeconfig解决配置
+
+[常见问题]
+1. 如果报错"localhost:8080 connection refused":
+   -> current-context为空,执行: kubectl --kubeconfig=xxx.yaml config use-context xxx-context
+2. 如果报错"x509: certificate is valid for ... not X":
+   -> apiserver证书的SAN里没有X,需要给apiserver证书加SAN(参考Q1)
+3. 如果报错"Forbidden":
+   -> 检查RBAC是否正确配置,证书CN是否和ClusterRoleBinding里的name一致 
+
+Q4: 为什么遇到了current-context为空就无法访问集群? 原理是什么? 我不太懂current-context
+
+[什么是current-context]
+current-context是kubeconfig文件里的一个字段,它告诉kubectl"默认使用哪个context".
+一个context = 一个"集群+用户"的组合,它定义了:
+- 连哪个集群(cluster字段)
+- 用什么身份登录(user字段)
+- 可选的默认namespace(namespace字段)
+
+[为什么current-context为空会导致连接失败]
+
+当current-context为空时:
+1. kubectl不知道应该用哪个context
+2. kubectl无法知道:
+   - 连哪个apiserver地址(需要从cluster里取server字段)
+   - 用什么证书/密钥认证(需要从user里取client-certificate/client-key)
+3. kubectl会尝试"降级"到默认行为:
+   - 尝试连接localhost:8080(这是kubectl在没有配置时的默认行为)
+   - 但通常这个端口没有服务,所以报错"connection refused"
+
+[一个kubeconfig的完整结构示例]
+
+apiVersion: v1
+kind: Config
+clusters:
+- name: kubernetes              # 集群配置的名字
+  cluster:
+    server: https://192.168.13.128:6443
+    certificate-authority-data: ...
+users:
+- name: readonly-user           # 用户配置的名字
+  user:
+    client-certificate-data: ...
+    client-key-data: ...
+contexts:
+- name: readonly-user-context   # context的名字
+  context:
+    cluster: kubernetes         # 引用上面的cluster名字
+    user: readonly-user         # 引用上面的user名字
+current-context: readonly-user-context  # 这个字段告诉kubectl默认用哪个context
+
+[如果current-context为空会发生什么]
+
+假设你的kubeconfig里current-context: "":
+$ kubectl get pods
+# kubectl的逻辑:
+# 1. 读取kubeconfig
+# 2. 发现current-context为空
+# 3. 尝试找第一个context -> 但即使找到,kubectl也不会自动用(需要显式设置)
+# 4. 回退到默认行为: 尝试连接http://localhost:8080
+# 5. 报错: connection refused
+
+[解决方案]
+
+方式1: 设置current-context(推荐)
+kubectl --kubeconfig=/path/to/config.yaml config use-context readonly-user-context
+
+方式2: 每次显式指定context
+kubectl --kubeconfig=/path/to/config.yaml --context=readonly-user-context get pods
+
+方式3: 用环境变量临时指定
+export KUBECONFIG=/path/to/config.yaml
+kubectl config use-context readonly-user-context
+kubectl get pods
+
+[为什么生成kubeconfig时第5.4步很重要]
+
+# 5.4 设为默认context
+kubectl --kubeconfig=${KUBECONFIG_OUT} config use-context ${USER_NAME}-context
+
+这一步就是在kubeconfig文件里写入:
+current-context: readonly-user-context
+
+有了这个字段,kubectl才知道"默认用哪个context",才不会回退到localhost:8080.
+
+[总结]
+- current-context = kubeconfig里"默认用哪个context"的标记
+- 如果为空,kubectl不知道用哪个cluster+user,会尝试连接localhost:8080
+- 所以生成kubeconfig时一定要设置current-context,或者在运行时显式指定--context
